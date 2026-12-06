@@ -4,8 +4,7 @@ author: "Samantha Malek"
 date: "2026-12-05"
 output: word_document
 ---
-### Notes
-
+### Notes?
 
 # Research Question 3) Does the timing of first VTE following glioblastoma surgery associated with an increase in the hazard of death?
 
