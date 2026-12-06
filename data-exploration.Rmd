@@ -5,14 +5,6 @@ date: "2026-11-23"
 editor_options: 
   chunk_output_type: console
 ---
-**Setup**
-```{r Setup}
-library(readxl)
-library(naniar)
-library(dplyr)
-library(gtsummary)
-source("load-data.R")
-```
 
 **Descriptive Statistics/Data Exploration**
 
@@ -23,7 +15,6 @@ print(missingness_table)
 sum(tolower(df$TotalRadDose) == "unknown", na.rm = TRUE) 
 sum(tolower(df$ECOG) == "unknown", na.rm = TRUE)
 
-
 ```
 
 - total unknown radiation dose (could be considered missing?) = 41
@@ -31,16 +22,8 @@ sum(tolower(df$ECOG) == "unknown", na.rm = TRUE)
 - other than that, no missing covariate data
 
 ```{r splitting up vte, greater/less than 3 mos}
-
-df <- df %>% mutate(vte_timing = case_when(
-  Vte_status == 0 ~ "No VTE", 
-  Time_vte <=3 ~ "VTE <= 3 mos", 
-  Time_vte > 3 ~ "VTE > 3 mos"))
-
 table(df$vte_timing, useNA = "ifany")
 ```
-
-- split up VTE into greater than or less than 3 months, might be helpful for analyses?
 
 ```{r descriptive statistics}
 

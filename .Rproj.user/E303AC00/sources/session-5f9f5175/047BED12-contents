@@ -1,0 +1,630 @@
+---
+title: "cox-regression-models"
+author: "Samantha Malek"
+date: "2026-12-05"
+output: word_document
+---
+### Notes?
+
+# Research Question 3) Does the timing of first VTE following glioblastoma surgery associated with an increase in the hazard of death?
+
+### Operational Definitions:
+
+**Time origin:** Date of surgery for glioblastoma
+
+**Venous thromboembolism (VTE):** First confirmed deep vein thrombosis or pulmonary embolism identified from diagnostic reports following surgery
+
+**Early VTE:** Patient develops VTE within 3 months of glioblastoma surgery
+
+**Late VTE:** Patient develops VTE after 3 months of glioblastoma surgery
+
+**No VTE:** Patient does not develop VTE during the observation period
+
+```{r data cleaning td}
+
+source(here::here("load-data.R"))
+
+# Create two variable to indicate when each type of VTE occurred
+df_cox <- df %>%
+  rename(Time_death = `Time_death/censoring`) %>%
+  mutate(
+    Time_early_vte = if_else(
+      Vte_status == 1 & vte_timing == 
+        "Early VTE",
+      Time_vte, NA_real_
+    ),
+    Time_late_vte = ifelse(
+      Vte_status == 1 & vte_timing == "Late VTE",
+      Time_vte, NA_real_
+    )
+  )
+
+# Make follow-up intervals:
+# tstart (beginning of observation period)
+# tstop (end of observation period)
+# death (whether death occurred at the end of the interval)
+
+df_long <- tmerge(
+  data1 = df_cox,
+  data2 = df_cox,
+  id = ID,
+  death = event(Time_death, Death_status)
+)
+
+# Add time dependent variables
+# tdc() splits the patients follow up at the specified vte time and changes the indicator from 0 to 1.
+df_long <- tmerge(
+  data1 = df_long,
+  data2 = df_cox,
+  id = ID,
+  early_vte = tdc(Time_early_vte),
+  late_vte = tdc(Time_late_vte)
+)
+
+# Create a single categorical variable named "vte_td" with a level for each outcome
+df_long <- df_long %>%
+  mutate(
+    vte_td = case_when(
+      early_vte == 1 ~ "Early VTE",
+      late_vte == 1 ~ "Late VTE",
+      TRUE ~ "No VTE"
+  ),
+  vte_td = factor(
+    vte_td,
+    levels = c("No VTE", "Early VTE", "Late VTE")
+  ))
+
+# Definitions:
+# vte_timing: when the patient eventually experienced VTE
+# vte_td: the patients VTE status during the particular interval
+```
+
+## 3.1 Descriptive statistics and cumulative incidence
+
+### Figure 1. Aalen-Johansen cumulative incidence of first VTE following surgery, accounting for competing mortality
+```{r fig1}
+df_ci <- df %>%
+  mutate(
+    time = ifelse(
+      Vte_status == 1,
+      Time_vte,
+      `Time_death/censoring`
+    ),
+    event = case_when(
+      Vte_status == 1 ~ 1,
+      Death_status == 1 ~ 2,
+      TRUE ~ 0
+    ),
+    event = factor(
+      event,
+      levels = c(0,1,2),
+      labels = c("Censored", "VTE", "Death before VTE")))
+
+ci_fit <- tidycmprsk::cuminc(
+  Surv(time, event) ~ 1,
+  data = df_ci
+)
+
+ci_fit %>%
+  ggcuminc(outcome = "VTE") +
+  add_confidence_interval() +
+  add_risktable() +
+  geom_vline(
+    xintercept = 3,
+    linetype = "dashed",
+    colour = "red"
+  ) +
+  labs(
+    x = "Time since surgery (months)",
+    y = "Cumulative incidence of VTE"
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent()
+  )
+```
+Estimated probability of experiencing a VTE over time following surgery, accounting for death as a competing event. 
+
+### Table 1. Cumulative incidence of VTE following surgery over time
+```{r tab1}
+tidycmprsk::tbl_cuminc(
+  ci_fit,
+  times = c(1, 3, 6, 12, 24),
+  outcomes = "VTE"
+) %>%
+  modify_header(
+    stat_1 = "**1 month**",
+    stat_2 = "**3 months**",
+    stat_3 = "**6 months**",
+    stat_4 = "**12 months**",
+    stat_5 = "**24 months**"
+  ) %>%
+  bold_labels()
+```
+
+
+### Table 2. Descriptive characteristics according to timing of first VTE
+```{r tab2}
+df %>%
+  mutate(
+    follow_up = `Time_death/censoring`,
+    time_to_vte = if_else(
+      Vte_status == 1, Time_vte, NA_real_
+    ),
+    post_vte_time = if_else(
+      Vte_status == 1,
+      follow_up - Time_vte,
+      NA_real_
+    )
+  ) %>%
+  select(
+    vte_timing, Death_status, follow_up,
+    time_to_vte, post_vte_time
+  ) %>%
+  tbl_summary(
+    by = vte_timing,
+    type = list(
+      Death_status ~ "categorical"
+    ),
+    statistic = list(
+      all_continuous() ~ "{median} ({p25}, {p75})",
+      all_categorical() ~ "{n} ({p}%)"
+    ),
+    label = list(
+      Death_status ~ "Mortality status",
+      follow_up ~ "Observed follow-up time",
+      time_to_vte ~ "Time to VTE",
+      post_vte_time ~ "Time from VTE to end of follow-up"
+    ),
+    missing = "no"
+  ) %>%
+  add_overall() %>%
+  bold_labels()
+```
+
+## 3.2 Un-adjusted time dependent Cox Regression Models
+
+VTE status is modeled as a time dependent covariate. Patients contributed to VTE-free follow-up time until their first VTE, after which they contributed follow-up time into the early or late VTE group.
+
+This is a preliminary inferential analysis using an un-adjusted time-dependent Cox regression model.
+
+**The model is:**
+$$
+h_i(t)=h_0(t)\exp\left[
+\beta_1 E_i(t)+\beta_2 L_i(t)
+\right]
+$$
+**Where:**
+
+- $h_0(t)$: Baseline hazard of death.
+
+- $E_i(t)$: Time-dependent indicator of early VTE.
+
+- $L_i(t)$: Time-dependent indicator of late VTE.
+
+- $\exp(\beta_1)$: Hazard ratio for early VTE compared with VTE-free status.
+
+- $\exp(\beta_2)$: Hazard ratio for late VTE compared with VTE-free status.
+
+
+### Table 3. Un-adjusted hazard of death following early versus late VTE after glioblastoma surgery.
+```{r tab3}
+# Relevel vte variable so the comparison group is Early VTE
+df_long <- df_long %>%
+  mutate(
+    vte_td_late_ref = relevel(
+      vte_td,
+      ref = "Late VTE"
+    )
+  )
+
+# The early VTE coefficient in this model directly compares the hazard of death following early VTE with the hazard of death following late VTE, at the same time since surgery.
+cox_unadj_late_ref <- coxph(
+  Surv(tstart, tstop, death) ~ vte_td_late_ref,
+  data = df_long
+)
+
+cox_unadj_late_ref %>%
+  tbl_regression(
+    exponentiate = TRUE,
+    label = list(
+      vte_td_late_ref ~ "Timing of first VTE"
+    )
+  ) %>%
+  bold_labels()
+
+
+```
+Note: VTE free follow-up was retained in the model, but only the comparison between early and late VTE is presented.
+
+
+## 3.3 Uni-variable Cox regression of baseline covariates
+
+**Definitions:**
+
+Sex: Male and female
+
+Age: two age groups (< 65 years of age and >= 65 years of age)	
+
+MGMT: methylated and unmethylated. Promoter methylation refers to an epigenetic modification (the addition of methyl groups) to the promoter region of a specific DNA methyltransferase gene. A methylated MGMT leads to better treatment response to chemotherapy and a more favorable prognosis.
+
+ECOG: a Performance Status measure. It is a standardized 6-point scale (Grades 0 to 5) created by the Eastern Cooperative Oncology Group to measure how a cancer diagnosis and its symptoms impact a patient's daily living abilities and physical functioning. In this study patients with ECOG score >= 3 were excluded.      
+
+EOR: extent of resection. Levels include: Biopsy; STR (Subtotal resection); GTR (Gross total resection); and Unknown
+
+TotalRadDose: total radiation dose received. Levels include:  <4000cGy, 4000-4500cGy, >4500cGy, and Unknown
+
+Note: Unknown categories in every variable EXCECPT MGMT were exluded. See descriptive analysis for numerical summaries of missing data.
+
+### Table 4. Uni-variable associations between baseline patient characteristics and hazard of death following glioblastoma surgery.
+```{r tab4}
+# Prepare data 
+df_univ <- df_cox %>%
+  mutate(
+    # Re-code unknown categories as missing values EXCEPT MGMT (missing = 330, 21.8%)
+    across(
+      c(TotalRadDose, EOR, ECOG),
+      ~ na_if(as.character(.x), "Unknown")
+    ),
+    # Convert categorical variables to factors
+    across(
+      c(Sex, MGMT, ECOG, EOR, TotalRadDose),
+      ~ droplevels(as.factor(.x))
+    ),
+    # order radiation dose properly
+    TotalRadDose = factor(
+      TotalRadDose,
+      levels = c("<4000cGy", "4000-4500cGy", ">4500cGy")
+    )
+  )
+
+tab_univ <- df_univ %>%
+  tbl_uvregression(
+    method = coxph,
+    y = Surv(Time_death, Death_status),
+    include = c(Age, Sex, MGMT, ECOG, EOR, TotalRadDose),
+    exponentiate = TRUE,
+    label = list(
+      Age ~ "Age (years)",
+      Sex ~ "Sex",
+      MGMT ~ "MGMT status",
+      ECOG ~ "ECOG status",
+      EOR ~ "Extent of resection",
+      TotalRadDose ~ "Total radiation dose"
+    )
+  ) %>%
+ add_n(location = "level") %>%
+  add_nevent(location = "level") %>%
+  add_global_p() %>%
+  bold_labels()
+
+tab_univ
+```
+NOTE: This shows both total N and Event N (deaths) to compare the sample size in each category, this should be shown in a descriptive stat table earlier in the report.
+
+## 3.4 Multi-variable time-dependent Cox regression
+
+```{r data cleaning adj}
+df_adj <- df_long %>%
+  mutate(
+    # Recode unknown categories EXCEPT MGMT
+    across(
+      c(TotalRadDose, EOR, ECOG),
+      ~ na_if(as.character(.x), "Unknown")
+    ),
+
+    # Convert categorical variables to factors
+    across(
+      c(Age, Sex, MGMT, ECOG, EOR, TotalRadDose),
+      ~ droplevels(as.factor(.x))
+    ),
+
+    # Order radiation dose
+    TotalRadDose = factor(
+      TotalRadDose,
+      levels = c("<4000cGy", "4000-4500cGy", ">4500cGy")
+    ),
+
+    # Set reference category for VTE
+    vte_td = relevel(factor(vte_td), ref = "No VTE")
+  )
+```
+
+### Table 5. Association between VTE timing and hazard of death following sequential adjustment for covariates.
+```{r tab5}
+# determine which covariates to include based on p value.
+covariate_order <- tab_univ$table_body %>%
+  filter(row_type == "label") %>%
+  select(variable, label, p.value) %>%
+  arrange(p.value)
+
+covariate_order
+
+df_seq <- df_adj %>%
+  tidyr::drop_na(ECOG, EOR, TotalRadDose) %>%
+  mutate(
+    MGMT = forcats::fct_na_value_to_level(
+      MGMT, level = "Unknown"
+    )
+  ) %>%
+  tidyr::drop_na(ECOG, EOR, TotalRadDose) %>%
+  droplevels()
+
+# sequentially add covariates
+covariates <- covariate_order$variable
+
+models <- list(
+  Model_0 = coxph(
+    Surv(tstart, tstop, death) ~ vte_td,
+    data = df_seq
+  )
+)
+
+for (i in seq_along(covariates)) {
+
+  model_formula <- reformulate(
+    termlabels = c("vte_td", covariates[1:i]),
+    response = "Surv(tstart, tstop, death)"
+  )
+
+  models[[paste0("Model_", i)]] <- coxph(
+    model_formula,
+    data = df_seq
+  )
+}
+
+tab_seq <- lapply(models, function(model) {
+  tbl_regression(
+    model,
+    exponentiate = TRUE,
+    include = vte_td,
+    label = list(vte_td ~ "VTE status")
+  )
+}) %>%
+  tbl_merge(
+    tab_spanner = c(
+      "**Unadjusted**",
+      paste0("**+ ", covariates, "**")
+    )
+  ) %>%
+  bold_labels()
+
+tab_seq
+```
+
+Note: Covariates were sequentially added in ascending order of univariable global p-values. Each model includes all covariates introduced in preceding models. All models were fitted using the same study population to facilitate comparison of hazard ratio estimates. VTE status was modelled as a time-dependent covariate.
+
+## 3.5 Model comparison
+
+### Table 6. Comparison of sequential time-dependent Cox regression models
+``` {r tab6}
+model_comparison <- data.frame(
+  Model = names(models),
+  Added_covariate = c("None", covariates),
+  AIC = sapply(models, AIC),
+  BIC = sapply(models, BIC),
+  Deaths = sapply(models, function(x) x$nevent)
+)
+
+model_comparison %>%
+  flextable() %>%
+  set_header_labels(
+    Model = "Model",
+    Added_covariate = "Added covariate",
+    Deaths = "N (deaths)"
+  ) %>%
+  colformat_double(
+    j = c("AIC", "BIC"),
+    digits = 2
+  ) %>%
+  bold(i = which.min(model_comparison$AIC), j = "AIC") %>%
+  bold(i = which.min(model_comparison$BIC), j = "BIC") %>%
+  theme_booktabs()
+```
+
+### Table 7. Sequential likelihood ratio tests comparing nested time-dependent Cox regression models
+``` {r anova}
+tab_lrt <- do.call(
+  anova,
+  c(unname(models), list(test = "Chisq"))
+) %>%
+  as.data.frame()
+
+tab_lrt <- data.frame(
+  Model = names(models),
+  Added_covariate = c("None", covariates),
+  tab_lrt
+)
+
+# Rename columns
+colnames(tab_lrt) <- c(
+  "Model", "Added_covariate", "LogLik",
+  "Chisq", "df", "p_value"
+)
+
+# Format table
+tab_lrt %>%
+  mutate(
+    p_value = style_pvalue(p_value, digits = 3)
+  ) %>%
+  flextable::flextable() %>%
+  flextable::set_header_labels(
+    Model = "Model",
+    Added_covariate = "Added covariate",
+    LogLik = "Log-likelihood",
+    Chisq = "Chi-square",
+    df = "df",
+    p_value = "p-value"
+  ) %>%
+  flextable::colformat_double(
+    j = c("LogLik", "Chisq"),
+    digits = 2,
+    na_str = "—"
+  ) %>%
+  flextable::colformat_int(
+    j = "df",
+    na_str = "—"
+  ) %>%
+  flextable::theme_booktabs() %>%
+  flextable::bold(part = "header") %>%
+  flextable::autofit()
+```
+
+### 3.6 Model diagnostics
+
+``` {r ph assumption check}
+# Prepare final analysis dataset
+df_final <- df_adj %>%
+  mutate(
+    MGMT = forcats::fct_na_value_to_level(
+      MGMT, level = "Unknown"
+    )
+  ) %>%
+  tidyr::drop_na(ECOG, EOR) %>%
+  droplevels()
+
+# Fit final multivariable Cox model
+cox_final <- coxph(
+  Surv(tstart, tstop, death) ~
+    vte_td + Age + Sex + MGMT + ECOG + EOR,
+  data = df_final
+)
+
+ph_final <- cox.zph(cox_final)
+
+ph_final$table %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("Covariate") %>%
+  mutate(
+    p = style_pvalue(p, digits = 3)
+  ) %>%
+  flextable::flextable() %>%
+  flextable::set_header_labels(
+    chisq = "Chi-square",
+    df = "df",
+    p = "p-value"
+  ) %>%
+  flextable::colformat_double(
+    j = "chisq",
+    digits = 3
+  ) %>%
+  flextable::theme_booktabs() %>%
+  flextable::bold(part = "header") %>%
+  flextable::autofit()
+```
+
+
+```{r ph_plots, fig.width=7, fig.height=8, out.width="100%", fig.align="center"}
+par(mfrow = c(3, 2))
+
+plot(ph_final)
+
+par(mfrow = c(1, 1))
+```
+Seems like MGMT  may violate the PH assumption.
+
+## 3.7 Final un-stratified covariate adjusted cox model
+``` {r tab?}
+
+# Create final regression table
+tab_final <- tbl_regression(
+  cox_final,
+  exponentiate = TRUE,
+  label = list(
+    vte_td ~ "Time-dependent VTE status",
+    Age ~ "Age (years)",
+    Sex ~ "Sex",
+    MGMT ~ "MGMT status",
+    ECOG ~ "ECOG status",
+    EOR ~ "Extent of resection"
+  )
+) %>%
+  add_global_p() %>%
+  modify_header(
+    label = "**Covariate**",
+    estimate = "**aHR**"
+  ) %>%
+  bold_labels()
+
+tab_final
+```
+
+## 3.8 Stratify model by MGMT and compare
+``` {r strat by mgmt}
+cox_final_strat <- coxph(
+  Surv(tstart, tstop, death) ~
+    vte_td + Age + Sex + ECOG + EOR + strata(MGMT),
+  data = df_final
+)
+
+tab_ph_compare <- tbl_merge(
+  tbls = list(
+    tbl_regression(
+      cox_final,
+      exponentiate = TRUE,
+      include = vte_td
+    ),
+    tbl_regression(
+      cox_final_strat,
+      exponentiate = TRUE,
+      include = vte_td
+    )
+  ),
+  tab_spanner = c(
+    "**Original model**",
+    "**MGMT-stratified model**"
+  )
+)
+
+tab_ph_compare
+```
+No difference in estimates. Keep original model as final model
+
+## 3.9 Use stratified model to directly compare early vs late VTE
+
+### Table #. Multivariable time-dependent Cox regression analysis of mortality following glioblastoma surgery, 
+``` {r tab??}
+cox_final_timing <- coxph(
+  Surv(tstart, tstop, death) ~
+    relevel(vte_td, ref = "Late VTE") +
+    Age + Sex + ECOG + EOR + strata(MGMT),
+  data = df_final
+)
+
+tab_final_timing <- tbl_regression(
+  cox_final_timing,
+  exponentiate = TRUE,
+  pvalue_fun = label_style_pvalue(digits = 3),
+  label = list(
+    starts_with("relevel") ~ "Time-dependent VTE status",
+    Age ~ "Age (years)",
+    Sex ~ "Sex",
+    ECOG ~ "ECOG status",
+    EOR ~ "Extent of resection"
+  )
+) %>%
+  modify_table_body(
+    ~ .x %>%
+      mutate(
+        label = if_else(label == "No VTE", "No VTE yet", label)
+      )
+  ) %>%
+  modify_header(
+    label = "**Covariate**",
+    estimate = "**aHR**"
+  ) %>%
+  modify_source_note(
+    "Model stratified by MGMT status. Late VTE was the 
+    reference category. aHR = adjusted hazard ratio."
+  ) %>%
+  bold_labels()
+
+tab_final_timing
+```
+Note: stratified by MGMT. Late VTE is the reference category.
+
+## Final Model Interpretation and Conclusions
+
+After adjusting for age, sex, ECOG performance status, and extent of resection and stratifying by MGMT status, patients who developed early VTE had an estimated 11% higher hazard of death compared with patients who developed late VTE. However, this difference was not statistically significant (aHR = 1.11, 95% CI: 0.73–1.67, p = 0.633). Patients who had not yet developed VTE had a significantly lower hazard of death compared with patients who developed late VTE (aHR = 0.46, 95% CI: 0.32–0.66, p < 0.001).
+
+**Conclusions:**
+The occurrence of VTE was associated with an increased hazard of death following glioblastoma surgery, regardless of whether VTE occurred early or late. However, there was insufficient evidence that the hazard of death differed according to the timing of VTE occurrence.
