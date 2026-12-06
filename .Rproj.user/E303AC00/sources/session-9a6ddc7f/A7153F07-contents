@@ -1,0 +1,108 @@
+---
+title: 'SPH 719 Project'
+output: word_document
+date: "2026-11-23"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+library(readxl)
+library(dplyr)
+library(survival)
+```
+
+
+## Descriptive Stats - P
+
+## Research Question 1 ####  Y
+
+```{r}
+# ==============================================================================
+# 1. Load & Clean Data (Adjust column names to match ProjectC.xlsx exactly)
+# ==============================================================================
+gbm <- read_excel("ProjectC.xlsx") %>%
+  rename(
+    time_end = `Time_death/censoring`  # Rename column with slash for clean syntax
+  ) %>%
+  mutate(
+    # Ensure VTE time is NA for patients without VTE so tmerge() only splits VTE=1
+    time_vte_clean = ifelse(Vte_status == 1, Time_vte, NA_real_),
+    
+    # Convert covariates to factors with clear reference levels
+    Age          = factor(Age),          # Check levels(gbm$Age); relevel("< 65") if needed
+    Sex          = factor(Sex),
+    MGMT         = factor(MGMT),
+    ECOG         = factor(ECOG),
+    EOR          = factor(EOR),
+    TotalRadDose = factor(TotalRadDose)
+  )
+
+# Sanity checks for edge cases
+summary(gbm)
+
+gbm %>% filter(Vte_status == 1 & (Time_vte <= 0 | Time_vte >= time_end))
+
+# ==============================================================================
+# 2. Reshape to Counting-Process (Start-Stop) Format Using tmerge()
+# ==============================================================================
+# Base time-to-event dataset
+gbm_td <- tmerge(
+  data1 = gbm,
+  data2 = gbm,
+  id    = ID,
+  death = event(time_end, Death_status)
+)
+
+# Add time-dependent VTE indicator (0 before time_vte_clean, 1 after)
+gbm_td <- tmerge(
+  data1  = gbm_td,
+  data2  = gbm,
+  id     = ID,
+  vte_td = tdc(time_vte_clean)
+)
+
+# Verify split integrity
+cat("Deaths (Original vs Split):", sum(gbm$Death_status), "vs", sum(gbm_td$death), "\n")
+cat("Total Time (Original vs Split):",
+    round(sum(gbm$time_end), 2), "vs", round(sum(gbm_td$tstop - gbm_td$tstart), 2), "\n")
+
+# ==============================================================================
+# 3. Research Question 1: Association Between VTE(t) and Survival
+# ==============================================================================
+# Unadjusted time-dependent Cox model
+cox_rq1_crude <- coxph(Surv(tstart, tstop, death) ~ vte_td, data = gbm_td)
+summary(cox_rq1_crude)
+
+# Multivariable-adjusted time-dependent Cox model
+cox_rq1_adj <- coxph(
+  Surv(tstart, tstop, death) ~ vte_td + Age + Sex + MGMT + ECOG + EOR + TotalRadDose,
+  data = gbm_td
+)
+summary(cox_rq1_adj)
+
+# Check Proportional Hazards assumption
+cox.zph(cox_rq1_adj)
+
+# ==============================================================================
+# 4. Research Question 2: Effect Modification by Age (VTE(t) * Age)
+# ==============================================================================
+cox_rq2_inter <- coxph(
+  Surv(tstart, tstop, death) ~ vte_td * Age + Sex + MGMT + ECOG + EOR + TotalRadDose,
+  data = gbm_td
+)
+summary(cox_rq2_inter)
+
+# Formal Likelihood Ratio Test for the VTE * Age interaction
+anova(cox_rq1_adj, cox_rq2_inter, test = "Chisq")
+
+# Easy way to obtain the exact HR and 95% CI for VTE in the >= 65 age group:
+# Relevel Age so the older group is the reference category and inspect `vte_td`
+# (Replace ">= 65" with the exact level string shown by levels(gbm$Age))
+# gbm_td_relevel <- gbm_td %>% mutate(Age = relevel(Age, ref = ">= 65"))
+# summary(coxph(Surv(tstart, tstop, death) ~ vte_td * Age + Sex + MGMT + ECOG + EOR + TotalRadDose,
+#               data = gbm_td_relevel))
+```
+
+
+
