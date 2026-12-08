@@ -1,0 +1,427 @@
+---
+title: "Model3"
+author: "Samantha Malek"
+date: "2026-12-07"
+output: html_document
+---
+
+Among patients with glioblastoma who develop venous thromboembolism (VTE), is the timing of VTE diagnosis associated with subsequent survival?
+
+This analysis evaluates prognosis after VTE diagnosis, not overall survival from glioblastoma diagnosis
+
+```{r}
+# Descriptive cohort: keep unknown categories
+df_vte_all <- df %>%
+  filter(Vte_status == 1) %>%
+  mutate(
+    vte_timing = case_when(
+      Time_vte <= 3 ~ "Early VTE",
+      Time_vte > 3 ~ "Late VTE"
+    ),
+    vte_timing = factor(vte_timing, levels = c("Late VTE", "Early VTE")),
+    time_post_vte = `Time_death/censoring` - Time_vte
+  )
+
+# Cox analysis cohort: exclude unknown or missing ECOG and EOR
+df_vte <- df_vte_all %>%
+  filter(ECOG != "Unknown", EOR != "Unknown") %>%
+  droplevels()
+```
+
+```{r descriptives}
+vte_desc <- df_vte_all %>%
+  select(
+    vte_timing, Age, Sex, MGMT, ECOG, EOR,
+    TotalRadDose, Time_vte, time_post_vte, Death_status
+  ) %>%
+  tbl_summary(
+    by = vte_timing,
+    statistic = list(
+      all_continuous() ~ "{median} ({p25}, {p75})",
+      all_categorical() ~ "{n} ({p}%)"
+    ),
+    type = list(
+      Death_status ~ "categorical"
+    ),
+    label = list(
+      Age ~ "Age (years)",
+      MGMT ~ "MGMT status",
+      ECOG ~ "ECOG performance status",
+      EOR ~ "Extent of resection",
+      TotalRadDose ~ "Total radiation dose",
+      Time_vte ~ "Time to VTE (months)",
+      time_post_vte ~ "Post-VTE follow-up (months)",
+      Death_status ~ "Death status"
+    ),
+    missing = "ifany"
+  ) %>%
+  add_overall() %>%
+  bold_labels()
+
+vte_desc
+
+df_vte_all %>%
+  transmute(
+    Sex, Age, MGMT, ECOG,
+    Resection = EOR,
+    `Radiation dose` = TotalRadDose,
+    `VTE timing` = vte_timing,
+    `Follow-up status` = if_else(Death_status == 1, "Died", "Censored")
+  ) %>%
+  pivot_longer(everything(), names_to = "panel", values_to = "category",
+               values_transform = list(category = as.character)) %>%
+  mutate(category = coalesce(category, "Unknown")) %>%
+  count(panel, category) %>%
+  group_by(panel) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(category, pct)) +
+  geom_col(fill = "steelblue") +
+ geom_text(
+  aes(label = sprintf("%d\n(%.1f%%)", n, pct)),
+  vjust = -0.2,
+  size = 4.5
+) +
+ facet_wrap(~ panel, ncol = 4, scales = "free_x") +
+ggh4x::facetted_pos_scales(
+  x = list(
+    panel %in% c("Radiation dose", "MGMT") ~
+      scale_x_discrete(guide = guide_axis(angle = 45))
+  )
+) +
+  scale_y_continuous(limits = c(0, 110), breaks = seq(0, 100, 25)) +
+  labs(x = NULL, y = "Percentage (%)") +
+  theme_classic(base_size = 15)
+```
+
+
+```{r cum incidence}
+df_ci <- df %>%
+  mutate(
+    time = if_else(
+      Vte_status == 1,
+      Time_vte,
+      `Time_death/censoring`
+    ),
+    event = case_when(
+      Vte_status == 1 ~ "VTE",
+      Vte_status == 0 & Death_status == 1 ~ "Death",
+      Vte_status == 0 & Death_status == 0 ~ "Censored"
+    ),
+    event = factor(
+      event,
+      levels = c("Censored", "VTE", "Death")
+    )
+  )
+
+ci_fit <- tidycmprsk::cuminc(
+  Surv(time, event) ~ 1,
+  data = df_ci
+)
+
+library(ggsurvfit)
+ggcuminc(ci_fit, outcome = "VTE") +
+  add_confidence_interval() +
+  add_risktable() +
+  geom_vline(
+    xintercept = 3,
+    linetype = "dashed",
+    colour = "red"
+  ) +
+  labs(
+    title = "Cumulative incidence of first VTE",
+    x = "Months since surgery",
+    y = "Cumulative incidence of VTE"
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent()
+  ) +
+  theme_classic()
+```
+
+```{r adjusted and unadjusted models}
+cox_unadjusted <- coxph(
+  Surv(time_post_vte, Death_status) ~ vte_timing,
+  data = df_vte
+)
+
+tbl_regression(cox_unadjusted, exponentiate = TRUE)
+
+cox_adjusted <- coxph(
+  Surv(time_post_vte, Death_status) ~
+    vte_timing + Age + Sex + MGMT + ECOG + EOR,
+  data = df_vte
+)
+
+tbl_regression(cox_adjusted, exponentiate = TRUE)
+
+```
+
+```{r forest plot for adjusted}
+
+forest_data <- broom::tidy(
+  cox_adjusted, exponentiate = TRUE, conf.int = TRUE
+) %>%
+  mutate(
+    is_vte = startsWith(term, "vte_timing"),
+    predictor = case_when(
+      is_vte ~ "Early vs. late VTE",
+      startsWith(term, "Age")  ~ sub("^Age", "Age: ", term),
+      startsWith(term, "Sex")  ~ sub("^Sex", "Sex: ", term),
+      startsWith(term, "MGMT") ~ sub("^MGMT", "MGMT: ", term),
+      startsWith(term, "ECOG") ~ sub("^ECOG", "ECOG grade ", term),
+      startsWith(term, "EOR")  ~ sub("^EOR", "Resection: ", term),
+      TRUE ~ term
+    ),
+    hr_ci = sprintf("%.2f (%.2f–%.2f)", estimate, conf.low, conf.high)
+  ) %>%
+  arrange(desc(is_vte)) %>%
+  mutate(predictor = factor(predictor, levels = rev(unique(predictor))))
+
+# Align the HR and CI labels to the right of the longest interval.
+text_x <- max(forest_data$conf.high) * 1.15
+
+p_forest <- ggplot(forest_data, aes(y = predictor, colour = is_vte)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey55") +
+  geom_errorbar(
+    aes(xmin = conf.low, xmax = conf.high),
+    orientation = "y", width = 0.20, linewidth = 0.6
+  ) +
+  geom_point(aes(x = estimate), size = 2.8) +
+  geom_text(
+    aes(x = text_x, label = hr_ci,
+        fontface = if_else(is_vte, "bold", "plain")),
+    hjust = 0, size = 3.6
+  ) +
+  scale_x_log10(breaks = c(0.125, 0.25, 0.5, 1, 2, 4)) +
+  scale_colour_manual(
+    values = c("TRUE" = "#C93221", "FALSE" = "#2C3E50"),
+    guide = "none"
+  ) +
+  coord_cartesian(clip = "off") +
+  labs(
+    title = "Adjusted Hazard Ratios for Mortality After First VTE",
+    x = "Adjusted hazard ratio (log scale, 95% CI)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.title.x = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(10, 110, 10, 10)
+  )
+
+p_forest
+```
+
+
+```{r ph check}
+ph_adjusted <- cox.zph(cox_adjusted)
+
+ph_adjusted
+
+old_par <- par(mfrow = c(2, 3), mar = c(4, 4, 2, 1))
+par(cex = 1.1)
+plot(ph_adjusted)
+par(old_par)
+
+ph_adjusted_strat <- cox.zph(cox_adjusted_strat)
+
+ph_adjusted_strat
+
+old_par <- par(mfrow = c(2, 3), mar = c(4, 4, 2, 1))
+par(cex = 1.1)
+plot(ph_adjusted)
+par(old_par)
+
+
+```
+
+```{r stratify model by age}
+cox_adjusted_strat <- coxph(
+  Surv(time_post_vte, Death_status) ~
+    vte_timing + Sex + MGMT + ECOG + EOR +
+    strata(Age),
+  data = df_vte
+)
+
+tbl_regression(
+  cox_adjusted_strat,
+  exponentiate = TRUE
+)
+
+ph_adjusted_strat <- cox.zph(cox_adjusted_strat)
+
+ph_adjusted_strat
+
+bind_rows(
+  broom::tidy(cox_adjusted,
+              exponentiate = TRUE,
+              conf.int = TRUE) %>%
+    mutate(Model = "Original adjusted"),
+
+  broom::tidy(cox_adjusted_strat,
+              exponentiate = TRUE,
+              conf.int = TRUE) %>%
+    mutate(Model = "Age-stratified adjusted")
+) %>%
+  filter(term == "vte_timingEarly VTE") %>%
+  select(Model, estimate, conf.low, conf.high, p.value)
+```
+
+
+```{r forest plot stratified}
+
+forest_data_strat <- broom::tidy(
+  cox_adjusted_strat, exponentiate = TRUE, conf.int = TRUE
+) %>%
+  mutate(
+    is_vte = startsWith(term, "vte_timing"),
+    predictor = case_when(
+      is_vte ~ "Early vs. late VTE",
+      startsWith(term, "Age")  ~ sub("^Age", "Age: ", term),
+      startsWith(term, "Sex")  ~ sub("^Sex", "Sex: ", term),
+      startsWith(term, "MGMT") ~ sub("^MGMT", "MGMT: ", term),
+      startsWith(term, "ECOG") ~ sub("^ECOG", "ECOG grade ", term),
+      startsWith(term, "EOR")  ~ sub("^EOR", "Resection: ", term),
+      TRUE ~ term
+    ),
+    hr_ci = sprintf("%.2f (%.2f–%.2f)", estimate, conf.low, conf.high)
+  ) %>%
+  arrange(desc(is_vte)) %>%
+  mutate(predictor = factor(predictor, levels = rev(unique(predictor))))
+
+# Align the HR and CI labels to the right of the longest interval.
+text_x_strat <- max(forest_data_strat$conf.high) * 1.15
+
+p_forest_strat <- ggplot(forest_data_strat, aes(y = predictor, colour = is_vte)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey55") +
+  geom_errorbar(
+    aes(xmin = conf.low, xmax = conf.high),
+    orientation = "y", width = 0.20, linewidth = 0.6
+  ) +
+  geom_point(aes(x = estimate), size = 2.8) +
+  geom_text(
+    aes(x = text_x, label = hr_ci,
+        fontface = if_else(is_vte, "bold", "plain")),
+    hjust = 0, size = 3.6
+  ) +
+  scale_x_log10(breaks = c(0.125, 0.25, 0.5, 1, 2, 4)) +
+  scale_colour_manual(
+    values = c("TRUE" = "#C93221", "FALSE" = "#2C3E50"),
+    guide = "none"
+  ) +
+  coord_cartesian(clip = "off") +
+  labs(
+    title = "Adjusted Hazard Ratios for Mortality After First VTE",
+    subtitle = "Stratified by age group (< 65 and ≥ 65)",
+    x = "Adjusted hazard ratio (log scale, 95% CI)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.title.x = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    plot.margin = margin(10, 110, 10, 10)
+  )
+
+p_forest_strat
+```
+
+```{r just for fun}
+scores <- riskRegression::Score(
+  list(
+    Unadjusted = update(cox_unadjusted, data = step_data, x = TRUE, y = TRUE),
+    Adjusted = update(cox_adjusted, data = step_data, x = TRUE, y = TRUE),
+    `Age-stratified adjusted` = update(
+      cox_adjusted_strat, data = step_data, x = TRUE, y = TRUE
+    )
+  ),
+  formula = Surv(time_post_vte, Death_status) ~ 1,
+  data = step_data,
+  times = c(3, 6),
+  metrics = c("auc", "brier"),
+  split.method = "cv5",
+  B = 10,
+  seed = 719,
+  null.model = FALSE
+)
+
+scores$AUC$score
+scores$Brier$score
+```
+
+
+```{r model building check}
+
+# Use the same complete-case sample for every model.
+step_data <- df_vte %>%
+  drop_na(time_post_vte, Death_status, vte_timing, Age, Sex, MGMT, ECOG, EOR) %>%
+  droplevels()
+
+full_model <- coxph(
+  Surv(time_post_vte, Death_status) ~
+    vte_timing + Sex + MGMT + ECOG + EOR + strata(Age),
+  data = step_data
+)
+
+# Get one likelihood ratio p-value per covariate.
+term_tests <- drop1(
+  full_model,
+  scope = c("Sex", "MGMT", "ECOG", "EOR"),
+  test = "Chisq"
+)
+
+covariate_order <- rownames(term_tests)[order(term_tests[["Pr(>Chi)"]])]
+covariate_order <- setdiff(covariate_order, "<none>")
+
+results <- bind_rows(lapply(0:length(covariate_order), function(k) {
+  model <- coxph(
+    reformulate(
+      c("vte_timing", "strata(Age)", head(covariate_order, k)),
+      response = "Surv(time_post_vte, Death_status)"
+    ),
+    data = step_data
+  )
+
+  broom::tidy(model, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(startsWith(term, "vte_timing")) %>%
+    transmute(HR = estimate, lower = conf.low, upper = conf.high)
+})) %>%
+  mutate(
+    added = c("VTE timing + age strata", covariate_order),
+    change_from_previous_pct = 100 * (HR / lag(HR) - 1),
+    change_from_start_pct = 100 * (HR / first(HR) - 1)
+  ) %>%
+  select(added, HR, lower, upper, change_from_previous_pct, change_from_start_pct) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+results
+```
+
+$$
+h_i(t)=h_0(t)\exp\!\left(\beta_{\mathrm{VTE}}E_i\right)
+$$
+
+$$
+
+h_i(t)=h_0(t)\exp\!\left(
+\beta_{\mathrm{VTE}}E_i+\beta_{\mathrm{age}}A_i+
+\boldsymbol{\beta}^{\mathsf T}\mathbf X_i
+\right)
+
+$$
+
+$$
+
+h_i(t)=h_0(t)\exp\!\left[
+\beta_1\,\mathrm{VTE}_i(t)
++\beta_2\,\mathrm{Age65}_i
++\beta_3\,\mathrm{VTE}_i(t)\mathrm{Age65}_i
++\boldsymbol{\gamma}^{\mathsf T}\mathbf Z_i
+\right]
+
+$$
